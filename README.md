@@ -49,7 +49,7 @@ Box Account (OAuth kept off-VM by Fly.io Gateway)
 
 Visit `/proof` (or `GET /api/proof`) at any time to run a live real-time probe across both Sprites:
 
-1. **Courier Sprite Box Connector:** `HTTP 200` via `http://sprite.internal/v1/gateway/box/...` with **zero Box OAuth tokens** in `process.env` or filesystem.
+1. **Courier Sprite Box Connector:** `HTTP 200` via `http://sprite.internal/v1/gateway/box/...` with **zero Box OAuth tokens** in `process.env`.
 2. **Sandbox Sprite Box Denial:** live probe from `qdesk-sandbox` returns **`HTTP 403`** (`{"error":"sprite name must start with 'qdesk-courier'"}`).
 3. **Sandbox Internet Egress Block:** live probe to `https://example.com/` fails under Fly.io `network-policy` deny-all.
 4. **Private Service Grant Mesh:** `courier-to-sandbox` allows only `qdesk-courier` to call `qdesk-sandbox/detonate`.
@@ -58,7 +58,7 @@ Visit `/proof` (or `GET /api/proof`) at any time to run a live real-time probe a
 ## Threat & Business Anomaly Checks (`sandbox/server.py`)
 
 - **Polyglot & Executable Disguise Detection:** compares magic bytes (`%PDF-`, `PK\x03\x04`, `\x7fELF`, `MZ`, `<!doctype html>`) against claimed extensions.
-- **ZIP-Slip & Zip-Bomb Guards:** rejects `../`, absolute paths, Windows drive paths, compression ratios `>100x`, and uncompressed totals `>25 MiB`.
+- **ZIP-Slip & Zip-Bomb Guards:** normalizes mixed `/` and `\` paths, rejects `../`, absolute paths, Windows drive paths, executable members (`.exe`/`.bat`/`.ps1` even with trailing spaces/dots or inside `.xlsx`), compression ratios `>100x`, and uncompressed totals `>15 MiB`.
 - **PDF Active-Content Inspection:** detects `/JavaScript`, `/JS`, `/Launch`, `/OpenAction`, `/EmbeddedFile` plus text extraction via `pypdf`.
 - **XLSX / CSV Macro & Formula Injection:** detects embedded `xl/vbaProject.bin` and dangerous formulas (`=WEBSERVICE`, `=HYPERLINK`, `=CMD`, `=IMPORTXML`, DDE).
 - **Prompt-Injection & Zero-Width Steganography:** strips zero-width Unicode (`\u200b-\u200f\ufeff`) and flags instruction overrides & Box exfiltration prompts (`api.box.com/2.0/folders`, `sprite.internal`).

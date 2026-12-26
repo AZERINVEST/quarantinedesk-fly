@@ -243,7 +243,7 @@ async function loadProof() {
         <div class="${c.box_access_verified ? 'proof-pass' : 'proof-fail'}">
           ${c.box_access_verified ? 'VERIFIED · HTTP 200 via Gateway' : 'UNAVAILABLE'}
         </div>
-        <div class="proof-val">Zero Box OAuth tokens in process.env: ${c.zero_secrets_on_sprite}</div>
+        <div class="proof-val">Zero Box OAuth tokens in process.env: ${c.zero_secrets_in_env}</div>
       </div>
       <div class="proof-item">
         <h3>Sandbox Sprite Box Denial</h3>

@@ -5,9 +5,10 @@
  * Security invariants:
  *   - Holds ONLY the Fly.io Box Connector Gateway URL (zero OAuth tokens on disk or in env).
  *   - NEVER parses untrusted vendor documents or passes untrusted file text to an LLM.
- *   - Enforces strict Inbox-only parent boundary: refuses to read or move any Box file outside `QuarantineDesk-Inbox`.
- *   - Runs an autonomous background watcher polling `QuarantineDesk-Inbox` every 30s.
- *   - Physically moves each scanned file out of Inbox into Verified, Review, or Quarantined, and writes its `.verdict.json` receipt.
+ *   - Enforces Inbox-only parent boundary: refuses to read any Box file outside `QuarantineDesk-Inbox`.
+ *   - Runs an autonomous background watcher polling `QuarantineDesk-Inbox` every 30s with disk-persisted deduplication.
+ *   - Uses Fly.io's append-only Box Connector model: ONLY APPROVED files are promoted into `QuarantineDesk-Verified`;
+ *     REVIEW and QUARANTINED files are never promoted and receive JSON audit receipts in their respective folders.
  */
 
 import http from 'node:http';
@@ -19,15 +20,20 @@ import { generateDemoVendorDrop } from './demo-files.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const STATE_FILE = process.env.QDESK_STATE_FILE || path.join(__dirname, 'processed-ids.json');
 
 const PORT = Number(process.env.PORT || 8080);
 const BOX_CONNECTION_ID = process.env.BOX_CONNECTION_ID || 'kXYnLmVHcslbLOIdlIL3ig';
 const BOX_GATEWAY = process.env.BOX_GATEWAY || `http://sprite.internal/v1/gateway/box/${BOX_CONNECTION_ID}`;
 const SANDBOX_URL = process.env.SANDBOX_URL || 'http://detonate--qdesk-sandbox.sprite.internal';
 const WATCHER_INTERVAL_MS = Number(process.env.WATCHER_INTERVAL_MS || 30000);
+const PROOF_CACHE_MS = 15000;
 const MAX_BODY_BYTES = 7 * 1024 * 1024;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_CONCURRENT_SCANS = 2;
+const MAX_PROCESSED_IDS = 5000;
+const WRITE_RATE_WINDOW_MS = 5 * 60 * 1000;
+const WRITE_RATE_MAX = 12;
 
 const FOLDER_NAMES = {
   inbox: 'QuarantineDesk-Inbox',
@@ -50,8 +56,16 @@ const CSP_HEADER = [
 const recentRuns = [];
 const inFlightFileIds = new Set();
 const processedFileIds = new Set();
+const failedFileAttempts = new Map();
+const writeRateBuckets = new Map();
+
 let activeScans = 0;
+let watcherRunning = false;
+let manualBatchActive = false;
 let cachedFolders = null;
+let cachedProof = null;
+let cachedProofAt = 0;
+let proofInFlight = null;
 
 const watcherState = {
   enabled: true,
@@ -59,15 +73,77 @@ const watcherState = {
   last_tick_utc: null,
   ticks: 0,
   auto_processed_count: 0,
+  processed_total: 0,
   last_error: null,
 };
+
+async function loadProcessedIds() {
+  try {
+    const raw = await fs.readFile(STATE_FILE, 'utf8');
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) {
+      for (const id of arr.slice(-MAX_PROCESSED_IDS)) processedFileIds.add(String(id));
+      watcherState.processed_total = processedFileIds.size;
+    }
+  } catch {
+    // First boot
+  }
+}
+
+async function persistProcessedIds() {
+  try {
+    const arr = Array.from(processedFileIds).slice(-MAX_PROCESSED_IDS);
+    watcherState.processed_total = arr.length;
+    const tmp = `${STATE_FILE}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(arr), 'utf8');
+    await fs.rename(tmp, STATE_FILE);
+  } catch (err) {
+    console.error('[qdesk-courier] failed to persist processed ids:', err.message);
+  }
+}
 
 function sanitizeFilename(name) {
   const base = path.basename(String(name || 'vendor-file.bin')).replace(/[^a-zA-Z0-9._-]/g, '_');
   return base.slice(0, 120) || 'vendor-file.bin';
 }
 
+function checkSameOriginAndRateLimit(req) {
+  const host = (req.headers.host || '').toLowerCase();
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (originHost !== host) {
+        const err = new Error('Cross-origin write rejected');
+        err.statusCode = 403;
+        throw err;
+      }
+    } catch (e) {
+      if (e.statusCode) throw e;
+      const err = new Error('Invalid Origin header');
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+  const ip = String(req.headers['fly-client-ip'] || req.socket.remoteAddress || 'unknown');
+  const now = Date.now();
+  const bucket = (writeRateBuckets.get(ip) || []).filter((ts) => now - ts < WRITE_RATE_WINDOW_MS);
+  if (bucket.length >= WRITE_RATE_MAX) {
+    const err = new Error('Rate limit exceeded; retry in a few minutes');
+    err.statusCode = 429;
+    throw err;
+  }
+  bucket.push(now);
+  writeRateBuckets.set(ip, bucket);
+}
+
 async function readJsonBody(req) {
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (!ct.includes('application/json')) {
+    const err = new Error('Content-Type must be application/json');
+    err.statusCode = 415;
+    throw err;
+  }
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
@@ -138,15 +214,6 @@ async function boxGetFileMeta(fileId) {
     throw err;
   }
   return res.json();
-}
-
-async function boxMoveFile(fileId, targetFolderId) {
-  const res = await boxFetch(`/2.0/files/${encodeURIComponent(fileId)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ parent: { id: String(targetFolderId) } }),
-  });
-  return res.ok;
 }
 
 async function boxUploadFile(folderId, filename, buffer, contentType = 'application/octet-stream') {
@@ -230,9 +297,9 @@ async function boxDownloadBytes(fileId) {
   return Buffer.concat(chunks);
 }
 
-async function boxListFolder(folderId) {
+async function boxListFolder(folderId, limit = 100, offset = 0) {
   const res = await boxFetch(
-    `/2.0/folders/${encodeURIComponent(folderId)}/items?limit=25&fields=id,name,size,modified_at,sha1`
+    `/2.0/folders/${encodeURIComponent(folderId)}/items?limit=${limit}&offset=${offset}&fields=id,name,size,modified_at,sha1`
   );
   if (!res.ok) {
     throw new Error(`Box folder listing failed (HTTP ${res.status})`);
@@ -266,7 +333,8 @@ async function sendToSandboxDetonate(filename, rawBytes, boxFileId) {
 }
 
 async function processInboxBoxFile(fileId, trigger = 'manual') {
-  if (inFlightFileIds.has(fileId)) {
+  const sid = String(fileId);
+  if (inFlightFileIds.has(sid)) {
     const err = new Error('File is already being scanned');
     err.statusCode = 409;
     throw err;
@@ -277,14 +345,13 @@ async function processInboxBoxFile(fileId, trigger = 'manual') {
     throw err;
   }
 
-  inFlightFileIds.add(fileId);
+  inFlightFileIds.add(sid);
   activeScans++;
   try {
     const t0 = Date.now();
     const folders = await ensureBoxFolders();
 
-    // P0 #1 & #2 fix: verify parent === Inbox and take filename + size from Box metadata, NEVER from caller
-    const meta = await boxGetFileMeta(fileId);
+    const meta = await boxGetFileMeta(sid);
     if (String(meta?.parent?.id) !== String(folders.inbox)) {
       const err = new Error('Refused: file is not inside QuarantineDesk-Inbox');
       err.statusCode = 403;
@@ -296,16 +363,16 @@ async function processInboxBoxFile(fileId, trigger = 'manual') {
       throw err;
     }
     const authoritativeName = meta.name || 'vendor-file.bin';
-    const rawBytes = await boxDownloadBytes(fileId);
+    const rawBytes = await boxDownloadBytes(sid);
     const courierSha256 = crypto.createHash('sha256').update(rawBytes).digest('hex');
 
-    const verdict = await sendToSandboxDetonate(authoritativeName, rawBytes, fileId);
+    const verdict = await sendToSandboxDetonate(authoritativeName, rawBytes, sid);
     if (verdict.file_info?.sha256_input !== courierSha256) {
       throw new Error('SHA-256 mismatch between Courier download and Sandbox input');
     }
 
-    // Fly.io Box Connector enforces non-destructive append-only endpoints (no delete/move).
-    // Security model: untrusted Inbox stays immutable; ONLY APPROVED files are promoted into Verified.
+    // Fly.io Box Connector is append-only (PUT/delete return HTTP 403):
+    // Untrusted Inbox stays immutable; ONLY APPROVED files are promoted into Verified.
     const targetFolderKey =
       verdict.verdict === 'APPROVED' ? 'verified' : verdict.verdict === 'REVIEW' ? 'review' : 'quarantined';
     const targetFolderId = folders[targetFolderKey];
@@ -318,11 +385,17 @@ async function processInboxBoxFile(fileId, trigger = 'manual') {
     const receiptBuffer = Buffer.from(JSON.stringify(verdict, null, 2), 'utf8');
     const uploadedReceipt = await boxUploadFile(targetFolderId, receiptName, receiptBuffer, 'application/json');
 
-    processedFileIds.add(String(fileId));
+    processedFileIds.add(sid);
+    if (processedFileIds.size > MAX_PROCESSED_IDS) {
+      const oldest = processedFileIds.values().next().value;
+      if (oldest) processedFileIds.delete(oldest);
+    }
+    await persistProcessedIds();
+
     const record = {
       run_id: `qd_${crypto.randomBytes(4).toString('hex')}`,
       trigger,
-      box_source_file_id: fileId,
+      box_source_file_id: sid,
       promoted_to_verified_file_id: promotedFile?.id || null,
       box_receipt_file_id: uploadedReceipt?.id || null,
       box_receipt_folder: FOLDER_NAMES[targetFolderKey],
@@ -335,31 +408,59 @@ async function processInboxBoxFile(fileId, trigger = 'manual') {
     if (recentRuns.length > 25) recentRuns.length = 25;
     return record;
   } finally {
-    inFlightFileIds.delete(fileId);
+    inFlightFileIds.delete(sid);
     activeScans--;
   }
 }
 
 async function runAutonomousWatcherTick() {
-  if (!watcherState.enabled) return;
+  if (!watcherState.enabled || watcherRunning || manualBatchActive) return;
+  watcherRunning = true;
   watcherState.ticks++;
   watcherState.last_tick_utc = new Date().toISOString();
   try {
     const folders = await ensureBoxFolders();
-    const { files } = await boxListFolder(folders.inbox);
-    for (const f of files.slice(0, 3)) {
-      if (processedFileIds.has(String(f.id)) || inFlightFileIds.has(f.id) || activeScans >= MAX_CONCURRENT_SCANS) continue;
-      if (Number(f.size || 0) > MAX_FILE_BYTES) continue;
-      await processInboxBoxFile(f.id, 'autonomous_watcher');
-      watcherState.auto_processed_count++;
+    // P0-1 fix: scan across paginated Inbox, filter UNPROCESSED files first, then take up to 5 per tick
+    let offset = 0;
+    const pending = [];
+    while (pending.length < 5 && offset < 500) {
+      const page = await boxListFolder(folders.inbox, 100, offset);
+      for (const f of page.files) {
+        const fid = String(f.id);
+        const attempts = failedFileAttempts.get(fid) || 0;
+        if (processedFileIds.has(fid) || inFlightFileIds.has(fid) || attempts >= 2) continue;
+        if (Number(f.size || 0) > MAX_FILE_BYTES) {
+          processedFileIds.add(fid);
+          continue;
+        }
+        pending.push(f);
+        if (pending.length >= 5) break;
+      }
+      offset += 100;
+      if (offset >= page.total_count || page.files.length === 0) break;
     }
-    watcherState.last_error = null;
+
+    for (const f of pending) {
+      if (manualBatchActive || activeScans >= MAX_CONCURRENT_SCANS) break;
+      const fid = String(f.id);
+      try {
+        await processInboxBoxFile(fid, 'autonomous_watcher');
+        watcherState.auto_processed_count++;
+      } catch (fileErr) {
+        // P2-1 fix: per-file catch prevents poison-pill file from starving the rest of the Inbox
+        failedFileAttempts.set(fid, (failedFileAttempts.get(fid) || 0) + 1);
+        watcherState.last_error = `${fid}: ${fileErr.message}`;
+      }
+    }
+    if (pending.length > 0 && !watcherState.last_error) watcherState.last_error = null;
   } catch (err) {
     watcherState.last_error = err.message;
+  } finally {
+    watcherRunning = false;
   }
 }
 
-async function buildLiveProof() {
+async function computeLiveProof() {
   const secretEnvVars = Object.keys(process.env).filter(
     (k) => /(BOX_TOKEN|BOX_CLIENT|BOX_SECRET|OAUTH|ACCESS_TOKEN|REFRESH_TOKEN)/i.test(k)
   );
@@ -400,8 +501,7 @@ async function buildLiveProof() {
       box_access_verified: courierBoxStatus === 200,
       box_error: boxError,
       secret_env_vars_present: secretEnvVars,
-      zero_secrets_on_sprite: secretEnvVars.length === 0,
-      inbox_only_parent_enforced: true,
+      zero_secrets_in_env: secretEnvVars.length === 0,
       untrusted_file_parsing: false,
       llm_invoked: false,
       autonomous_watcher: watcherState,
@@ -433,7 +533,7 @@ async function buildLiveProof() {
         'Live Fly.io Box OAuth Connector Gateway (credentials never enter either Sprite)',
         'Live Fly.io Private Service Grant (courier-to-sandbox)',
         'Live Fly.io Network Policy deny-all internet egress on qdesk-sandbox',
-        'Autonomous 30s Box Inbox watcher + real Box file move & JSON audit receipt storage',
+        'Autonomous 30s Box Inbox watcher + append-only Verified promotion & JSON audit receipts',
       ],
       simulated_components: [
         '1-click Demo button generates synthetic vendor invoice/pricing/archive files on demand',
@@ -441,6 +541,26 @@ async function buildLiveProof() {
     },
     timestamp_utc: new Date().toISOString(),
   };
+}
+
+// P2-2 fix: single-flight + 15s cache prevents /api/proof from amplifying DoS onto sandbox
+async function buildLiveProof() {
+  const now = Date.now();
+  if (cachedProof && now - cachedProofAt < PROOF_CACHE_MS) {
+    return { ...cachedProof, cached: true };
+  }
+  if (!proofInFlight) {
+    proofInFlight = computeLiveProof()
+      .then((res) => {
+        cachedProof = res;
+        cachedProofAt = Date.now();
+        return res;
+      })
+      .finally(() => {
+        proofInFlight = null;
+      });
+  }
+  return proofInFlight;
 }
 
 const MIME_TYPES = {
@@ -483,10 +603,10 @@ export function createServer() {
       if (req.method === 'GET' && pathname === '/api/box/inbox') {
         const folders = await ensureBoxFolders();
         const [inbox, verified, review, quarantined] = await Promise.all([
-          boxListFolder(folders.inbox),
-          boxListFolder(folders.verified),
-          boxListFolder(folders.review),
-          boxListFolder(folders.quarantined),
+          boxListFolder(folders.inbox, 25),
+          boxListFolder(folders.verified, 1),
+          boxListFolder(folders.review, 1),
+          boxListFolder(folders.quarantined, 1),
         ]);
         return sendJson(res, 200, {
           folders,
@@ -496,28 +616,37 @@ export function createServer() {
             review: review.total_count,
             quarantined: quarantined.total_count,
           },
-          inbox: inbox.files,
+          inbox: inbox.files.map((f) => ({
+            ...f,
+            processed: processedFileIds.has(String(f.id)),
+          })),
           watcher: watcherState,
         });
       }
 
       if (req.method === 'POST' && pathname === '/api/demo/run') {
-        const folders = await ensureBoxFolders();
-        const batchTag = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(8, 14);
-        const files = generateDemoVendorDrop(batchTag);
-        const results = [];
+        checkSameOriginAndRateLimit(req);
+        manualBatchActive = true;
+        try {
+          const folders = await ensureBoxFolders();
+          const batchTag = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(8, 14);
+          const files = generateDemoVendorDrop(batchTag);
+          const results = [];
 
-        for (const item of files) {
-          const uploaded = await boxUploadFile(folders.inbox, item.filename, item.bytes);
-          const record = await processInboxBoxFile(uploaded.id, 'demo_batch');
-          record.scenario = item.scenario;
-          results.push(record);
+          for (const item of files) {
+            const uploaded = await boxUploadFile(folders.inbox, item.filename, item.bytes);
+            const record = await processInboxBoxFile(uploaded.id, 'demo_batch');
+            record.scenario = item.scenario;
+            results.push(record);
+          }
+          return sendJson(res, 200, { batch_tag: batchTag, folders, results });
+        } finally {
+          manualBatchActive = false;
         }
-
-        return sendJson(res, 200, { batch_tag: batchTag, folders, results });
       }
 
       if (req.method === 'POST' && pathname === '/api/scan/box-file') {
+        checkSameOriginAndRateLimit(req);
         const body = await readJsonBody(req);
         if (!body.file_id) {
           return sendJson(res, 400, { error: 'file_id is required' });
@@ -527,6 +656,7 @@ export function createServer() {
       }
 
       if (req.method === 'POST' && pathname === '/api/scan/upload') {
+        checkSameOriginAndRateLimit(req);
         const body = await readJsonBody(req);
         if (!body.filename || !body.content_base64) {
           return sendJson(res, 400, { error: 'filename and content_base64 are required' });
@@ -535,11 +665,16 @@ export function createServer() {
         if (rawBytes.length === 0 || rawBytes.length > MAX_FILE_BYTES) {
           return sendJson(res, 413, { error: 'File must be between 1 byte and 5 MiB' });
         }
-        const folders = await ensureBoxFolders();
-        const safeName = sanitizeFilename(body.filename);
-        const uploaded = await boxUploadFile(folders.inbox, safeName, rawBytes);
-        const record = await processInboxBoxFile(uploaded.id, 'custom_upload');
-        return sendJson(res, 200, record);
+        manualBatchActive = true;
+        try {
+          const folders = await ensureBoxFolders();
+          const safeName = sanitizeFilename(body.filename);
+          const uploaded = await boxUploadFile(folders.inbox, safeName, rawBytes);
+          const record = await processInboxBoxFile(uploaded.id, 'custom_upload');
+          return sendJson(res, 200, record);
+        } finally {
+          manualBatchActive = false;
+        }
       }
 
       if (req.method === 'GET') {
@@ -575,10 +710,11 @@ export function createServer() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await loadProcessedIds();
   const server = createServer();
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[qdesk-courier] listening on 0.0.0.0:${PORT} -> sandbox ${SANDBOX_URL}`);
     setInterval(runAutonomousWatcherTick, WATCHER_INTERVAL_MS).unref();
-    setTimeout(runAutonomousWatcherTick, 4000).unref();
+    setTimeout(runAutonomousWatcherTick, 3000).unref();
   });
 }
