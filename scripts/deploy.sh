@@ -27,8 +27,8 @@ JSON
 
 echo "=== 4. Starting detonate HTTP service on qdesk-sandbox (port 8081) ==="
 fly sprites exec -s qdesk-sandbox -- sh -c '
-  sprite-env services delete detonate >/dev/null 2>&1 || true
-  sprite-env services create detonate --http-port 8081 --restart always -- python3 /home/sprite/app/server.py
+  sprite-env services create detonate --http-port 8081 --restart always -- python3 /home/sprite/app/server.py >/dev/null 2>&1 || true
+  sprite-env services restart detonate
   sleep 2
   curl -sf http://127.0.0.1:8081/health
 '
@@ -46,8 +46,8 @@ fly sprites file push "$ROOT_DIR/courier/public/app.js" qdesk-courier:/home/spri
 
 echo "=== 7. Starting http service on qdesk-courier (port 8080) ==="
 fly sprites exec -s qdesk-courier -- sh -c '
-  sprite-env services delete http >/dev/null 2>&1 || true
-  sprite-env services create http --http-port 8080 --restart always -- node /home/sprite/app/server.mjs
+  sprite-env services create http --http-port 8080 --restart always -- node /home/sprite/app/server.mjs >/dev/null 2>&1 || true
+  sprite-env services restart http
   sleep 2
   curl -sf http://127.0.0.1:8080/health
 '
