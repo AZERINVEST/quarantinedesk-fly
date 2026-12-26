@@ -1,0 +1,12 @@
+{
+  "name": "quarantinedesk-fly",
+  "version": "1.0.0",
+  "description": "Two-Sprite zero-trust vendor file intake & quarantine agent for Box on Fly.io Sprites",
+  "type": "module",
+  "scripts": {
+    "start:courier": "node courier/server.mjs",
+    "test:courier": "node --test tests/courier.test.mjs",
+    "test:sandbox": "python3 -m unittest discover -s sandbox -p 'test_*.py'"
+  },
+  "license": "MIT"
+}

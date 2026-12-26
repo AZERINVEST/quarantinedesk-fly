@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QuarantineDesk — Zero-Trust Vendor Drop for Box on Fly.io Sprites</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">QuarantineDesk</span>
+      </div>
+
+      <nav class="segmented" role="tablist" aria-label="Workspace views">
+        <button id="tab-desk" class="seg-btn active" role="tab" aria-selected="true" data-view="desk">Intake desk</button>
+        <button id="tab-proof" class="seg-btn" role="tab" aria-selected="false" data-view="proof">Live proof</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="btn-run-demo" class="btn-primary">Run live vendor drop demo</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- VIEW 1: INTAKE DESK -->
+    <section id="view-desk" class="view active">
+      <div class="page-head">
+        <div>
+          <h1>Detonate untrusted Box vendor files without exposing your drive</h1>
+          <p class="subtitle">
+            Box OAuth grants full account access. QuarantineDesk splits intake across two Fly.io Sprites:
+            the courier moves raw bytes through the Box Connector and never parses them; the air-gapped sandbox has zero Box access and zero internet egress.
+          </p>
+        </div>
+      </div>
+
+      <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+
+      <!-- Architecture flow hairline bar -->
+      <div class="arch-strip" aria-label="Two-Sprite isolation boundary">
+        <div class="arch-node">
+          <div class="arch-title">Box Connector</div>
+          <div class="arch-meta">OAuth kept off-VM</div>
+        </div>
+        <div class="arch-arrow" aria-hidden="true">→</div>
+        <div class="arch-node">
+          <div class="arch-title">qdesk-courier</div>
+          <div class="arch-meta">Zero file parsing · HTTP 200 Box</div>
+        </div>
+        <div class="arch-arrow" aria-hidden="true">→</div>
+        <div class="arch-node arch-node-isolated">
+          <div class="arch-title">qdesk-sandbox</div>
+          <div class="arch-meta">HTTP 403 Box · Zero egress · Typed JSON</div>
+        </div>
+        <div class="arch-arrow" aria-hidden="true">→</div>
+        <div class="arch-node">
+          <div class="arch-title">Box Receipts</div>
+          <div class="arch-meta">Verified or Quarantined folder</div>
+        </div>
+      </div>
+
+      <div class="workspace-grid">
+        <!-- Left column: verdicts & custom upload -->
+        <div class="col-main">
+          <div class="section-bar">
+            <h2>Detonation verdicts</h2>
+            <label class="upload-trigger">
+              <input id="file-input" type="file" accept=".pdf,.xlsx,.csv,.zip,.txt,.json" />
+              <span>Drop custom file to Box &amp; scan</span>
+            </label>
+          </div>
+
+          <div id="verdicts-empty" class="empty-state">
+            <p>Click <strong>Run live vendor drop demo</strong> to upload three real vendor files (a clean invoice PDF, a poisoned pricing CSV with formula and prompt injection, and a Zip-Slip archive) into Box and detonate them across both Sprites.</p>
+          </div>
+
+          <div id="verdicts-list" class="verdicts-list"></div>
+
+          <div class="section-bar" style="margin-top: 28px;">
+            <h2>Live Box folders</h2>
+            <button id="btn-refresh-box" class="btn-subtle">Refresh Box</button>
+          </div>
+          <div id="box-folders-panel" class="box-panel">
+            <div class="muted">Loading Box folder counts through Fly.io Connector Gateway...</div>
+          </div>
+        </div>
+
+        <!-- Right column: syntax-highlighted JSON receipt inspector -->
+        <aside class="col-inspector">
+          <div class="section-bar">
+            <h2>Sanitized JSON receipt</h2>
+            <span id="inspector-meta" class="muted">Select a verdict</span>
+          </div>
+          <pre id="json-inspector" class="json-viewer"><code>// Run the live demo or select any scanned file to inspect its SHA-256 verified JSON verdict.</code></pre>
+        </aside>
+      </div>
+    </section>
+
+    <!-- VIEW 2: LIVE PROOF -->
+    <section id="view-proof" class="view">
+      <div class="page-head">
+        <div>
+          <h1>Cryptographic &amp; isolation proof</h1>
+          <p class="subtitle">
+            Every check below runs live across both Fly.io Sprites and the Box Connector Gateway right now.
+            Zero mocked status flags, zero secrets on disk.
+          </p>
+        </div>
+        <button id="btn-run-proof" class="btn-primary">Re-run live isolation probe</button>
+      </div>
+
+      <div id="proof-summary" class="proof-grid"></div>
+
+      <div class="section-bar" style="margin-top: 24px;">
+        <h2>Raw live probe payload</h2>
+        <span id="proof-timestamp" class="muted"></span>
+      </div>
+      <pre id="proof-json" class="json-viewer"><code>// Click "Live proof" to probe both Sprites in real time.</code></pre>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+.DS_Store
+node_modules/
+__pycache__/
+*.pyc
+.env
+EXTERNAL_AUDIT_PROMPT.md
+demo-video/
