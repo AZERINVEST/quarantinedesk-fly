@@ -49,6 +49,7 @@ const CSP_HEADER = [
 
 const recentRuns = [];
 const inFlightFileIds = new Set();
+const processedFileIds = new Set();
 let activeScans = 0;
 let cachedFolders = null;
 
@@ -303,21 +304,26 @@ async function processInboxBoxFile(fileId, trigger = 'manual') {
       throw new Error('SHA-256 mismatch between Courier download and Sandbox input');
     }
 
-    // Route to Verified, Review, or Quarantined folder AND physically move the original file out of Inbox
+    // Fly.io Box Connector enforces non-destructive append-only endpoints (no delete/move).
+    // Security model: untrusted Inbox stays immutable; ONLY APPROVED files are promoted into Verified.
     const targetFolderKey =
       verdict.verdict === 'APPROVED' ? 'verified' : verdict.verdict === 'REVIEW' ? 'review' : 'quarantined';
     const targetFolderId = folders[targetFolderKey];
 
-    const movedOriginal = await boxMoveFile(fileId, targetFolderId);
+    let promotedFile = null;
+    if (verdict.verdict === 'APPROVED') {
+      promotedFile = await boxUploadFile(targetFolderId, `verified-${sanitizeFilename(authoritativeName)}`, rawBytes);
+    }
     const receiptName = `${verdict.verdict.toLowerCase()}-${sanitizeFilename(authoritativeName)}.verdict.json`;
     const receiptBuffer = Buffer.from(JSON.stringify(verdict, null, 2), 'utf8');
     const uploadedReceipt = await boxUploadFile(targetFolderId, receiptName, receiptBuffer, 'application/json');
 
+    processedFileIds.add(String(fileId));
     const record = {
       run_id: `qd_${crypto.randomBytes(4).toString('hex')}`,
       trigger,
       box_source_file_id: fileId,
-      original_file_moved: movedOriginal,
+      promoted_to_verified_file_id: promotedFile?.id || null,
       box_receipt_file_id: uploadedReceipt?.id || null,
       box_receipt_folder: FOLDER_NAMES[targetFolderKey],
       box_receipt_name: uploadedReceipt?.name || receiptName,
@@ -342,7 +348,7 @@ async function runAutonomousWatcherTick() {
     const folders = await ensureBoxFolders();
     const { files } = await boxListFolder(folders.inbox);
     for (const f of files.slice(0, 3)) {
-      if (inFlightFileIds.has(f.id) || activeScans >= MAX_CONCURRENT_SCANS) continue;
+      if (processedFileIds.has(String(f.id)) || inFlightFileIds.has(f.id) || activeScans >= MAX_CONCURRENT_SCANS) continue;
       if (Number(f.size || 0) > MAX_FILE_BYTES) continue;
       await processInboxBoxFile(f.id, 'autonomous_watcher');
       watcherState.auto_processed_count++;
@@ -415,7 +421,7 @@ async function buildLiveProof() {
       trigger: r.trigger,
       filename: r.verdict.file_info.filename,
       verdict: r.verdict.verdict,
-      original_file_moved: r.original_file_moved,
+      promoted_to_verified_file_id: r.promoted_to_verified_file_id,
       box_source_file_id: r.box_source_file_id,
       box_receipt_file_id: r.box_receipt_file_id,
       sha256_input: r.verdict.file_info.sha256_input,

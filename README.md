@@ -40,8 +40,8 @@ Box Account (OAuth kept off-VM by Fly.io Gateway)
               │
               ▼  Strict Typed JSON Verdict (`APPROVED` | `REVIEW` | `QUARANTINED`, 0 raw preview)
 ┌───────────────────────────┐
-│  Box Physical Routing     │  • Moves original file out of Inbox AND writes `.verdict.json`
-│  via Box Connector        │    into `Verified`, `Review`, or `Quarantined` folder
+│  Append-Only Promotion    │  • ONLY APPROVED files are promoted to `QuarantineDesk-Verified`
+│  via Box Connector        │  • Writes `.verdict.json` to `Verified`, `Review`, or `Quarantined`
 └───────────────────────────┘
 ```
 
