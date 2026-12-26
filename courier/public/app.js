@@ -4,7 +4,12 @@ let runs = [];
 let selectedRunId = null;
 
 function escHtml(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function highlightJson(obj) {
@@ -115,24 +120,28 @@ async function loadBoxInbox() {
       .join('');
 
     panel.innerHTML = `
-      <div class="box-folder-grid">
+      <div class="box-folder-grid" style="grid-template-columns: repeat(4, minmax(0, 1fr));">
         <div class="box-folder-item">
-          <div class="box-folder-name">QuarantineDesk-Inbox</div>
+          <div class="box-folder-name">Inbox (Watched 30s)</div>
           <div class="box-folder-count">${data.counts.inbox}</div>
         </div>
         <div class="box-folder-item">
-          <div class="box-folder-name">QuarantineDesk-Verified</div>
+          <div class="box-folder-name">Verified</div>
           <div class="box-folder-count" style="color: var(--green);">${data.counts.verified}</div>
         </div>
         <div class="box-folder-item">
-          <div class="box-folder-name">QuarantineDesk-Quarantined</div>
+          <div class="box-folder-name">Review</div>
+          <div class="box-folder-count" style="color: var(--amber);">${data.counts.review}</div>
+        </div>
+        <div class="box-folder-item">
+          <div class="box-folder-name">Quarantined</div>
           <div class="box-folder-count" style="color: var(--red);">${data.counts.quarantined}</div>
         </div>
       </div>
       ${
         inboxRows
-          ? `<table class="inbox-table"><thead><tr><th>File in Box Inbox</th><th>Size</th><th>Action</th></tr></thead><tbody>${inboxRows}</tbody></table>`
-          : `<div class="muted">No files in QuarantineDesk-Inbox yet. Click "Run live vendor drop demo" to seed 3 vendor files into Box.</div>`
+          ? `<table class="inbox-table"><thead><tr><th>Pending in Box Inbox</th><th>Size</th><th>Action</th></tr></thead><tbody>${inboxRows}</tbody></table>`
+          : `<div class="muted">Inbox is clean. Autonomous watcher polls every 30s (ticks: ${data.watcher?.ticks ?? 0}, auto-processed: ${data.watcher?.auto_processed_count ?? 0}). Drop any file in Box or click "Run live vendor drop demo".</div>`
       }
     `;
 
@@ -252,7 +261,9 @@ async function loadProof() {
       </div>
       <div class="proof-item">
         <h3>Private Service Grant Mesh</h3>
-        <div class="proof-pass">VERIFIED · courier-to-sandbox</div>
+        <div class="${data.private_service_grant?.verified_live ? 'proof-pass' : 'proof-fail'}">
+          ${data.private_service_grant?.verified_live ? 'VERIFIED · courier-to-sandbox' : 'UNREACHABLE'}
+        </div>
         <div class="proof-val">${escHtml(data.private_service_grant?.internal_endpoint || '')}</div>
       </div>
     `;

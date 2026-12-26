@@ -33,10 +33,9 @@
     <section id="view-desk" class="view active">
       <div class="page-head">
         <div>
-          <h1>Detonate untrusted Box vendor files without exposing your drive</h1>
+          <h1>Catch swapped IBANs and poisoned Box invoices before anyone pays</h1>
           <p class="subtitle">
-            Box OAuth grants full account access. QuarantineDesk splits intake across two Fly.io Sprites:
-            the courier moves raw bytes through the Box Connector and never parses them; the air-gapped sandbox has zero Box access and zero internet egress.
+            An autonomous two-Sprite Fly.io agent that watches your Box Inbox, detonates untrusted vendor files in an air-gapped Sprite (HTTP 403 Box, zero internet egress), moves bad files into Quarantine, and writes SHA-256 verified verdicts.
           </p>
         </div>
       </div>
@@ -61,8 +60,8 @@
         </div>
         <div class="arch-arrow" aria-hidden="true">→</div>
         <div class="arch-node">
-          <div class="arch-title">Box Receipts</div>
-          <div class="arch-meta">Verified or Quarantined folder</div>
+          <div class="arch-title">Box Routing</div>
+          <div class="arch-meta">Moves file + writes JSON receipt</div>
         </div>
       </div>
 

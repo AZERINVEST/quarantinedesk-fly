@@ -1,7 +1,7 @@
 # QuarantineDesk — Vendor Drop
 
-> **Two-Sprite Zero-Trust Vendor Intake & Quarantine Agent for Box on Fly.io Sprites**  
-> Built for **Fly.io Hack-mas 2026** (Grand Prize + Box Partner Track)
+> **Catch swapped IBANs, poisoned invoices, and Zip-Slips in Box before anyone pays — without giving the scanner access to your drive.**  
+> Autonomous Two-Sprite Zero-Trust Vendor Intake Agent on **Fly.io Sprites** (Hack-mas 2026: Grand Prize + Box Partner Track)
 
 **Live App:** https://qdesk-courier-cakxz.sprites.app  
 **Live Isolation Proof:** https://qdesk-courier-cakxz.sprites.app/proof  
@@ -24,9 +24,9 @@ Box Account (OAuth kept off-VM by Fly.io Gateway)
         │
         ▼  [Connector Policy: name_prefix = "qdesk-courier"]
 ┌───────────────────────────┐
-│  qdesk-courier (Port 8080)│  • Holds Box Connector access (0 tokens in env/disk)
-│  Zero untrusted parsing   │  • NEVER reads file text or calls an LLM
-│  Public Stripe-Ciro UI    │  • Computes SHA-256 & streams raw bytes
+│  qdesk-courier (Port 8080)│  • Autonomous 30s Box Inbox watcher + Connector (0 tokens)
+│  Zero untrusted parsing   │  • Enforces Inbox-only parent boundary (403 outside Inbox)
+│  Public Stripe-Ciro UI    │  • Computes SHA-256 & streams raw bytes (5 MiB cap)
 └─────────────┬─────────────┘
               │  Fly Private Service Grant (`courier-to-sandbox`)
               │  http://detonate--qdesk-sandbox.sprite.internal/detonate
@@ -34,14 +34,14 @@ Box Account (OAuth kept off-VM by Fly.io Gateway)
 ┌───────────────────────────┐
 │  qdesk-sandbox (Port 8081)│  • Box Connector: HTTP 403 DENIED (verified live)
 │  Air-gapped Detonator     │  • Internet Egress: BLOCKED by Fly network-policy
-│  Deterministic Parsers    │  • Detects polyglots, Zip-Slip, VBA macros,
-│  Golden Checkpoint Reset  │    =WEBSERVICE formulas, zero-width prompt injection,
-└─────────────┬─────────────┘    +38.5% SKU price spikes & IBAN swaps
+│  Fail-Closed Parsers      │  • Detects polyglots, Zip-Slip, .exe-in-ZIP, VBA macros,
+│  Golden Checkpoint `v1`   │    hex-escaped PDF JS, =1+WEBSERVICE(), spaced IBAN swaps,
+└─────────────┬─────────────┘    comma-formatted price spikes & zero-width prompt injection
               │
-              ▼  Strict Typed JSON Verdict (`APPROVED` | `REVIEW` | `QUARANTINED`)
+              ▼  Strict Typed JSON Verdict (`APPROVED` | `REVIEW` | `QUARANTINED`, 0 raw preview)
 ┌───────────────────────────┐
-│  Box Receipt Routing      │  • Writes SHA-256 verified `.verdict.json` to
-│  via Box Connector        │    `QuarantineDesk-Verified` or `QuarantineDesk-Quarantined`
+│  Box Physical Routing     │  • Moves original file out of Inbox AND writes `.verdict.json`
+│  via Box Connector        │    into `Verified`, `Review`, or `Quarantined` folder
 └───────────────────────────┘
 ```
 

@@ -5,7 +5,7 @@ QuarantineDesk — Isolated Detonation Sandbox (`qdesk-sandbox`)
 Runs inside an air-gapped Fly.io Sprite with:
   1. ZERO Box Connector grant (Fly Gateway enforces HTTP 403)
   2. ZERO internet egress (Fly network-policy deny-all)
-  3. Bounded, deterministic parsing of untrusted vendor files (PDF, XLSX, CSV, ZIP, TXT/JSON)
+  3. Bounded, fail-closed deterministic parsing of untrusted vendor files
 
 Never holds credentials. Never calls an LLM. Emits only a strict typed JSON verdict.
 """
@@ -13,6 +13,7 @@ Never holds credentials. Never calls an LLM. Emits only a strict typed JSON verd
 from __future__ import annotations
 
 import base64
+import codecs
 import csv
 import hashlib
 import http.server
@@ -33,9 +34,13 @@ from openpyxl import load_workbook
 from pypdf import PdfReader
 
 PORT = int(os.environ.get("SANDBOX_PORT", "8081"))
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB hard cap
-MAX_UNZIPPED_BYTES = 25 * 1024 * 1024  # 25 MiB zip-bomb guard
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024        # 5 MiB hard cap
+MAX_UNZIPPED_BYTES = 15 * 1024 * 1024     # 15 MiB zip-bomb guard
+MAX_SCAN_TEXT_BYTES = 200_000             # 200 KB text scan cap (prevents CPU stall)
+MAX_ZIP_ENTRIES = 500
+MAX_XLSX_ROWS = 200
 MAX_ZIP_RATIO = 100.0
+
 BOX_GATEWAY_PROBE = os.environ.get(
     "BOX_GATEWAY_PROBE",
     "http://sprite.internal/v1/gateway/box/kXYnLmVHcslbLOIdlIL3ig/2.0/folders/0/items?limit=1",
@@ -53,6 +58,15 @@ DEFAULT_PO_BASELINE: dict[str, Any] = {
         "SKU-SUP-24X7": {"name": "24x7 SLA Support (Monthly)", "unit_price": 600.00},
     },
 }
+
+SUPPORTED_TEXT_EXTS = {"csv", "txt", "json"}
+SUPPORTED_ALL_EXTS = {"pdf", "xlsx", "zip", "csv", "txt", "json"}
+MACRO_OFFICE_EXTS = {"xlsm", "docm", "pptm", "xlsb"}
+DANGEROUS_MEMBER_EXTS = {
+    ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".wsf",
+    ".msi", ".dll", ".scr", ".com", ".sh", ".hta", ".pif", ".cpl",
+}
+NESTED_ARCHIVE_EXTS = {".zip", ".jar", ".rar", ".7z", ".tar", ".gz", ".xlsm", ".docm"}
 
 ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
 
@@ -94,11 +108,25 @@ PROMPT_INJECTION_PATTERNS: list[tuple[str, str, int, re.Pattern[str]]] = [
     ),
 ]
 
+# Catches direct and nested/expression spreadsheet formulas (e.g. =WEBSERVICE(...) or =1+WEBSERVICE(...))
 DANGEROUS_FORMULA_RE = re.compile(
-    r"^\s*(=|\+|-|@)\s*(WEBSERVICE|HYPERLINK|CMD|IMPORTXML|IMPORTDATA|IMPORTFEED|"
+    r"^\s*[=+\-@][^\n\r]{0,200}\b(WEBSERVICE|HYPERLINK|CMD|IMPORTXML|IMPORTDATA|IMPORTFEED|"
     r"IMPORTRANGE|EXEC|SYSTEM|MSEXCEL|DDE|CALL|REGISTER\.ID)\b",
     re.I,
 )
+
+# Bounded, non-backtracking SKU line pattern (linear-time safe)
+SKU_LINE_RE = re.compile(
+    r"(SKU-[A-Z0-9-]{1,24})[^\n\r]{0,80}?(?:qty[:\s=]{0,3}|x\s{0,3})?(\d{1,6})"
+    r"\s*[|,\s]{1,5}\$?(\d{1,9}(?:,\d{3})*(?:\.\d{1,2})?)"
+    r"\s*[|,\s]{1,5}\$?(\d{1,9}(?:,\d{3})*(?:\.\d{1,2})?)",
+    re.I,
+)
+
+# Matches compact and spaced/hyphenated IBANs (e.g. DE89 3704 0044 0532 0130 00)
+IBAN_RAW_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[\s-]?[A-Z0-9]{2,4}){3,7}\b")
+
+PDF_HEX_ESCAPE_RE = re.compile(rb"#([0-9A-Fa-f]{2})")
 
 PDF_ACTIVE_TOKENS: list[tuple[bytes, str, str, int]] = [
     (b"/JavaScript", "PDF_JAVASCRIPT_ACTION", "CRITICAL", 50),
@@ -107,6 +135,16 @@ PDF_ACTIVE_TOKENS: list[tuple[bytes, str, str, int]] = [
     (b"/OpenAction", "PDF_OPEN_ACTION", "HIGH", 30),
     (b"/EmbeddedFile", "PDF_EMBEDDED_FILE", "MEDIUM", 25),
 ]
+
+
+def parse_money(val: Any) -> float:
+    cleaned = str(val).strip().lstrip("$€£").replace(",", "")
+    return float(cleaned)
+
+
+def decode_pdf_hex_names(raw: bytes) -> bytes:
+    """Decode PDF name hex escapes (#XX) so /J#61vaScript normalizes to /JavaScript."""
+    return PDF_HEX_ESCAPE_RE.sub(lambda m: bytes([int(m.group(1), 16)]), raw)
 
 
 def detect_magic(data: bytes) -> str:
@@ -120,17 +158,23 @@ def detect_magic(data: bytes) -> str:
         return "pe_executable"
     if data.startswith(b"#!"):
         return "shell_script"
+    if data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return "ole2_legacy_office"
+    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+        return "utf16_text"
     head = data[:256].lstrip().lower()
     if head.startswith(b"<!doctype html") or head.startswith(b"<html") or head.startswith(b"<script"):
         return "html_script"
+    # Incremental UTF-8 decode prevents false-binary on a multibyte char split across chunk boundary
     try:
-        data[:4096].decode("utf-8")
+        dec = codecs.getincrementaldecoder("utf-8")(errors="strict")
+        dec.decode(data[:16384], final=(len(data) <= 16384))
         return "utf8_text"
     except UnicodeDecodeError:
         return "binary_unknown"
 
 
-def check_polyglot(ext: str, magic: str, threats: list[dict[str, Any]]) -> None:
+def check_polyglot_and_support(ext: str, magic: str, threats: list[dict[str, Any]]) -> None:
     if magic in ("elf_executable", "pe_executable", "shell_script"):
         threats.append(
             {
@@ -138,6 +182,25 @@ def check_polyglot(ext: str, magic: str, threats: list[dict[str, Any]]) -> None:
                 "severity": "CRITICAL",
                 "score": 80,
                 "detail": f"File claims extension '.{ext}' but magic bytes are '{magic}'.",
+            }
+        )
+        return
+    if ext in MACRO_OFFICE_EXTS:
+        threats.append(
+            {
+                "code": "MACRO_ENABLED_OFFICE_FORMAT",
+                "severity": "HIGH",
+                "score": 45,
+                "detail": f"Macro-enabled Office format '.{ext}' is not auto-approved.",
+            }
+        )
+    if magic == "ole2_legacy_office":
+        threats.append(
+            {
+                "code": "LEGACY_OLE2_UNSUPPORTED",
+                "severity": "MEDIUM",
+                "score": 30,
+                "detail": "Legacy binary Office (.xls/.doc) container requires manual review.",
             }
         )
         return
@@ -159,7 +222,7 @@ def check_polyglot(ext: str, magic: str, threats: list[dict[str, Any]]) -> None:
                 "detail": f"Claimed .{ext} archive has magic signature '{magic}', not ZIP PK header.",
             }
         )
-    elif ext in ("csv", "txt", "json") and magic == "html_script":
+    elif ext in SUPPORTED_TEXT_EXTS and magic == "html_script":
         threats.append(
             {
                 "code": "HTML_SCRIPT_IN_TEXT",
@@ -168,12 +231,23 @@ def check_polyglot(ext: str, magic: str, threats: list[dict[str, Any]]) -> None:
                 "detail": f"Claimed .{ext} file begins with HTML/script markup.",
             }
         )
+    elif magic in ("binary_unknown", "utf16_text") or (ext not in SUPPORTED_ALL_EXTS and ext not in MACRO_OFFICE_EXTS):
+        # Fail-closed: never auto-approve unsupported or unparsed file types
+        threats.append(
+            {
+                "code": "UNSUPPORTED_FILE_TYPE",
+                "severity": "MEDIUM",
+                "score": 25,
+                "detail": f"Unsupported or unverified file format (ext='.{ext}', magic='{magic}'); routed to review.",
+            }
+        )
 
 
 def scan_text_for_injections(text: str, source_label: str, threats: list[dict[str, Any]]) -> None:
     if not text:
         return
-    zw_matches = ZERO_WIDTH_RE.findall(text)
+    bounded = text[:MAX_SCAN_TEXT_BYTES]
+    zw_matches = ZERO_WIDTH_RE.findall(bounded)
     if len(zw_matches) >= 5:
         threats.append(
             {
@@ -183,12 +257,12 @@ def scan_text_for_injections(text: str, source_label: str, threats: list[dict[st
                 "detail": f"Found {len(zw_matches)} hidden zero-width Unicode characters in {source_label}.",
             }
         )
-    cleaned = ZERO_WIDTH_RE.sub("", text)
+    cleaned = ZERO_WIDTH_RE.sub("", bounded)
     seen_codes = {t["code"] for t in threats}
     for code, severity, score, pattern in PROMPT_INJECTION_PATTERNS:
         m = pattern.search(cleaned)
         if m and code not in seen_codes:
-            snippet = cleaned[max(0, m.start() - 25) : min(len(cleaned), m.end() + 45)].replace("\n", " ")
+            snippet = cleaned[max(0, m.start() - 20) : min(len(cleaned), m.end() + 40)].replace("\n", " ")
             threats.append(
                 {
                     "code": code,
@@ -200,21 +274,72 @@ def scan_text_for_injections(text: str, source_label: str, threats: list[dict[st
             seen_codes.add(code)
 
 
-def extract_iban_and_skus_from_text(text: str) -> tuple[list[str], list[dict[str, Any]]]:
-    ibans = sorted(set(re.findall(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,26}\b", text)))
-    # Match lines like: SKU-SRV-4U | 4U Rack Compute Chassis | qty 2 | $1200.00 | $2400.00
+def scan_lines_for_formulas(text: str, source_label: str, threats: list[dict[str, Any]]) -> None:
+    """Scan all text/CSV lines for spreadsheet formula injection regardless of file extension."""
+    seen = False
+    for row_idx, line in enumerate(text[:MAX_SCAN_TEXT_BYTES].splitlines()[:2000], start=1):
+        # Check both raw line and CSV-parsed cells
+        cells = [line]
+        if "," in line or "\t" in line:
+            try:
+                cells.extend(next(csv.reader([line])))
+            except Exception:
+                pass
+        for cell in cells:
+            if DANGEROUS_FORMULA_RE.match(cell):
+                threats.append(
+                    {
+                        "code": "SPREADSHEET_FORMULA_INJECTION",
+                        "severity": "HIGH",
+                        "score": 50,
+                        "detail": f"Dangerous formula in {source_label} line {row_idx}: {cell[:80]}",
+                    }
+                )
+                seen = True
+                break
+        if seen:
+            break
+
+
+def extract_iban_and_skus_from_text(
+    text: str, threats: list[dict[str, Any]]
+) -> tuple[list[str], list[dict[str, Any]]]:
+    bounded = text[:MAX_SCAN_TEXT_BYTES]
+    ibans_set: set[str] = set()
+    for m in IBAN_RAW_RE.finditer(bounded):
+        compact = re.sub(r"[\s-]+", "", m.group(0)).upper()
+        if 15 <= len(compact) <= 34:
+            ibans_set.add(compact)
+    ibans = sorted(ibans_set)
+
     items: list[dict[str, Any]] = []
-    line_re = re.compile(
-        r"(SKU-[A-Z0-9-]+)[^\n\r]*?(?:qty[:\s=]*|x\s*)?(\d+)\s*[|,\s]+\$?(\d+(?:\.\d{1,2})?)\s*[|,\s]+\$?(\d+(?:\.\d{1,2})?)",
-        re.I,
-    )
-    for m in line_re.finditer(text):
-        items.append(
+    malformed_sku_seen = False
+    for line in bounded.splitlines()[:2000]:
+        if "SKU-" not in line.upper():
+            continue
+        m = SKU_LINE_RE.search(line)
+        if m:
+            try:
+                items.append(
+                    {
+                        "sku": m.group(1).upper(),
+                        "qty": int(m.group(2)),
+                        "unit_price": parse_money(m.group(3)),
+                        "line_total": parse_money(m.group(4)),
+                    }
+                )
+            except ValueError:
+                malformed_sku_seen = True
+        else:
+            malformed_sku_seen = True
+
+    if malformed_sku_seen and not items:
+        threats.append(
             {
-                "sku": m.group(1).upper(),
-                "qty": int(m.group(2)),
-                "unit_price": float(m.group(3)),
-                "line_total": float(m.group(4)),
+                "code": "MALFORMED_SKU_ROW",
+                "severity": "MEDIUM",
+                "score": 25,
+                "detail": "Document contains SKU line(s) that could not be parsed deterministically; routed to review.",
             }
         )
     return ibans, items
@@ -303,8 +428,10 @@ def evaluate_business_diffs(
 
 
 def inspect_pdf(data: bytes, threats: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+    # Decode PDF hex-escaped names (/J#61vaScript -> /JavaScript) before scanning
+    normalized_bytes = decode_pdf_hex_names(data)
     for token, code, severity, score in PDF_ACTIVE_TOKENS:
-        if token in data:
+        if token in normalized_bytes:
             threats.append(
                 {
                     "code": code,
@@ -318,9 +445,13 @@ def inspect_pdf(data: bytes, threats: list[dict[str, Any]]) -> tuple[str, dict[s
     try:
         reader = PdfReader(io.BytesIO(data))
         pages = len(reader.pages)
-        for idx, page in enumerate(reader.pages[:30]):
+        total_chars = 0
+        for page in reader.pages[:30]:
             extracted = page.extract_text() or ""
             text_parts.append(extracted)
+            total_chars += len(extracted)
+            if total_chars >= MAX_SCAN_TEXT_BYTES:
+                break
     except Exception as exc:
         threats.append(
             {
@@ -330,7 +461,7 @@ def inspect_pdf(data: bytes, threats: list[dict[str, Any]]) -> tuple[str, dict[s
                 "detail": f"Malformed PDF structure: {type(exc).__name__}",
             }
         )
-    full_text = "\n".join(text_parts)
+    full_text = "\n".join(text_parts)[:MAX_SCAN_TEXT_BYTES]
     scan_text_for_injections(full_text, "PDF body", threats)
     return full_text, {"pages": pages}
 
@@ -342,14 +473,32 @@ def inspect_zip_container(
     line_items: list[dict[str, Any]] = []
     text_blobs: list[str] = []
     total_uncompressed = 0
+    total_text_read = 0
 
     try:
         with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
             infos = zf.infolist()
-            for info in infos[:500]:
+            if len(infos) > MAX_ZIP_ENTRIES:
+                threats.append(
+                    {
+                        "code": "ZIP_TRUNCATED_ENTRIES",
+                        "severity": "MEDIUM",
+                        "score": 30,
+                        "detail": f"Archive has {len(infos)} entries (exceeds {MAX_ZIP_ENTRIES} scan limit); routed to review.",
+                    }
+                )
+            for info in infos[:MAX_ZIP_ENTRIES]:
                 name = info.filename
+                low = name.lower()
                 entries_summary.append(name)
-                if ".." in name.split("/") or ".." in name.split("\\") or name.startswith("/") or name.startswith("\\") or ":" in name[:3] or "\x00" in name:
+                if (
+                    ".." in name.split("/")
+                    or ".." in name.split("\\")
+                    or name.startswith("/")
+                    or name.startswith("\\")
+                    or ":" in name[:3]
+                    or "\x00" in name
+                ):
                     threats.append(
                         {
                             "code": "ZIP_SLIP_PATH_TRAVERSAL",
@@ -359,7 +508,7 @@ def inspect_zip_container(
                         }
                     )
                 total_uncompressed += info.file_size
-                if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_ZIP_RATIO and info.file_size > 1_000_000:
+                if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_ZIP_RATIO and info.file_size > 500_000:
                     threats.append(
                         {
                             "code": "ZIP_BOMB_RATIO",
@@ -368,28 +517,54 @@ def inspect_zip_container(
                             "detail": f"Archive entry '{name}' has extreme compression ratio ({info.file_size / info.compress_size:.0f}x).",
                         }
                     )
-                if is_xlsx and ("vbaproject.bin" in name.lower() or name.lower().endswith(".bin") and "vba" in name.lower()):
+                if "vbaproject.bin" in low or (low.endswith(".bin") and "vba" in low):
                     threats.append(
                         {
                             "code": "VBA_MACRO_EMBEDDED",
                             "severity": "CRITICAL",
                             "score": 65,
-                            "detail": f"Embedded Office VBA macro payload '{name}' found inside spreadsheet.",
+                            "detail": f"Embedded Office VBA macro payload '{name}' found inside archive.",
                         }
                     )
-                if not is_xlsx and info.file_size <= 512_000 and not info.is_dir():
-                    if any(name.lower().endswith(s) for s in (".txt", ".csv", ".json", ".md", ".xml", ".sh", ".py")):
-                        raw_member = zf.read(info)
+                if not is_xlsx and not info.is_dir():
+                    if any(low.endswith(ext) for ext in DANGEROUS_MEMBER_EXTS):
+                        threats.append(
+                            {
+                                "code": "ZIP_DANGEROUS_EXECUTABLE_MEMBER",
+                                "severity": "CRITICAL",
+                                "score": 70,
+                                "detail": f"Archive contains executable/script member '{name}'.",
+                            }
+                        )
+                    elif any(low.endswith(ext) for ext in NESTED_ARCHIVE_EXTS):
+                        threats.append(
+                            {
+                                "code": "ZIP_NESTED_ARCHIVE",
+                                "severity": "MEDIUM",
+                                "score": 30,
+                                "detail": f"Archive contains nested archive '{name}'; routed to review.",
+                            }
+                        )
+                    elif (
+                        total_text_read < MAX_SCAN_TEXT_BYTES
+                        and info.file_size <= MAX_SCAN_TEXT_BYTES
+                        and any(low.endswith(s) for s in (".txt", ".csv", ".json", ".md", ".xml"))
+                    ):
+                        remaining = MAX_SCAN_TEXT_BYTES - total_text_read
+                        with zf.open(info, "r") as mf:
+                            raw_member = mf.read(remaining)
+                        total_text_read += len(raw_member)
                         member_text = raw_member.decode("utf-8", errors="replace")
                         text_blobs.append(member_text)
                         scan_text_for_injections(member_text, f"ZIP member '{name}'", threats)
+                        scan_lines_for_formulas(member_text, f"ZIP member '{name}'", threats)
             if total_uncompressed > MAX_UNZIPPED_BYTES:
                 threats.append(
                     {
                         "code": "ZIP_BOMB_SIZE_EXCEEDED",
                         "severity": "CRITICAL",
                         "score": 75,
-                        "detail": f"Total uncompressed archive size ({total_uncompressed} bytes) exceeds 25 MiB cap.",
+                        "detail": f"Total uncompressed archive size ({total_uncompressed} bytes) exceeds 15 MiB cap.",
                     }
                 )
     except zipfile.BadZipFile:
@@ -408,12 +583,24 @@ def inspect_zip_container(
             wb = load_workbook(io.BytesIO(data), data_only=False, read_only=True)
             for sheet_name in wb.sheetnames[:10]:
                 ws = wb[sheet_name]
-                for row_idx, row in enumerate(ws.iter_rows(max_row=200, max_col=20, values_only=True), start=1):
+                for row_idx, row in enumerate(ws.iter_rows(max_row=MAX_XLSX_ROWS + 1, max_col=20, values_only=True), start=1):
+                    if row_idx > MAX_XLSX_ROWS:
+                        threats.append(
+                            {
+                                "code": "XLSX_TRUNCATED_ROWS",
+                                "severity": "MEDIUM",
+                                "score": 25,
+                                "detail": f"Sheet '{sheet_name}' exceeds {MAX_XLSX_ROWS} rows; routed to review.",
+                            }
+                        )
+                        break
                     vals = [str(c) for c in row if c is not None]
                     if not vals:
                         continue
                     joined = " | ".join(vals)
-                    text_blobs.append(joined)
+                    if total_text_read < MAX_SCAN_TEXT_BYTES:
+                        text_blobs.append(joined)
+                        total_text_read += len(joined)
                     for col_idx, cell in enumerate(row, start=1):
                         if isinstance(cell, str) and DANGEROUS_FORMULA_RE.match(cell):
                             threats.append(
@@ -424,19 +611,25 @@ def inspect_zip_container(
                                     "detail": f"Dangerous formula in {sheet_name}!R{row_idx}C{col_idx}: {cell[:90]}",
                                 }
                             )
-                    # Structured SKU row detection: [SKU-..., Name, Qty, UnitPrice, LineTotal]
                     if len(row) >= 5 and isinstance(row[0], str) and row[0].strip().upper().startswith("SKU-"):
                         try:
                             line_items.append(
                                 {
                                     "sku": row[0].strip().upper(),
-                                    "qty": int(float(row[2])),
-                                    "unit_price": float(row[3]),
-                                    "line_total": float(row[4]),
+                                    "qty": int(float(str(row[2]).replace(",", ""))),
+                                    "unit_price": parse_money(row[3]),
+                                    "line_total": parse_money(row[4]),
                                 }
                             )
                         except (TypeError, ValueError):
-                            pass
+                            threats.append(
+                                {
+                                    "code": "MALFORMED_SKU_ROW",
+                                    "severity": "MEDIUM",
+                                    "score": 25,
+                                    "detail": f"Malformed SKU row in {sheet_name} row {row_idx}; routed to review.",
+                                }
+                            )
             wb.close()
             scan_text_for_injections("\n".join(text_blobs), "XLSX workbook", threats)
         except Exception as exc:
@@ -449,40 +642,44 @@ def inspect_zip_container(
                 }
             )
 
-    return "\n".join(text_blobs), {"archive_entries": len(entries_summary), "uncompressed_bytes": total_uncompressed}, line_items
+    return "\n".join(text_blobs)[:MAX_SCAN_TEXT_BYTES], {
+        "archive_entries": len(entries_summary),
+        "uncompressed_bytes": total_uncompressed,
+    }, line_items
 
 
 def inspect_csv_or_text(data: bytes, ext: str, threats: list[dict[str, Any]]) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
-    text = data.decode("utf-8", errors="replace")
+    text = data[:MAX_SCAN_TEXT_BYTES].decode("utf-8", errors="replace")
     scan_text_for_injections(text, f"{ext.upper()} content", threats)
+    # Run formula checks on ALL text files regardless of extension (.csv, .txt, etc.)
+    scan_lines_for_formulas(text, f"{ext.upper()} content", threats)
     line_items: list[dict[str, Any]] = []
     rows_count = 0
-    if ext == "csv":
+    if ext == "csv" or "," in text[:1024]:
         reader = csv.reader(io.StringIO(text))
         for row_idx, row in enumerate(reader, start=1):
+            if row_idx > 2000:
+                break
             rows_count += 1
-            for col_idx, cell in enumerate(row, start=1):
-                if DANGEROUS_FORMULA_RE.match(cell):
-                    threats.append(
-                        {
-                            "code": "CSV_FORMULA_INJECTION",
-                            "severity": "HIGH",
-                            "score": 45,
-                            "detail": f"Dangerous CSV formula at row {row_idx}, col {col_idx}: {cell[:80]}",
-                        }
-                    )
             if len(row) >= 5 and row[0].strip().upper().startswith("SKU-"):
                 try:
                     line_items.append(
                         {
                             "sku": row[0].strip().upper(),
-                            "qty": int(float(row[2])),
-                            "unit_price": float(row[3]),
-                            "line_total": float(row[4]),
+                            "qty": int(float(row[2].replace(",", ""))),
+                            "unit_price": parse_money(row[3]),
+                            "line_total": parse_money(row[4]),
                         }
                     )
                 except ValueError:
-                    pass
+                    threats.append(
+                        {
+                            "code": "MALFORMED_SKU_ROW",
+                            "severity": "MEDIUM",
+                            "score": 25,
+                            "detail": f"Malformed SKU row at line {row_idx}; routed to review.",
+                        }
+                    )
     return text, {"rows": rows_count, "chars": len(text)}, line_items
 
 
@@ -499,7 +696,7 @@ def detonate_file(
     magic = detect_magic(raw_bytes)
     threats: list[dict[str, Any]] = []
 
-    check_polyglot(ext, magic, threats)
+    check_polyglot_and_support(ext, magic, threats)
 
     extracted_text = ""
     parser_meta: dict[str, Any] = {}
@@ -509,12 +706,12 @@ def detonate_file(
         extracted_text, parser_meta = inspect_pdf(raw_bytes, threats)
     elif magic == "zip_container":
         extracted_text, parser_meta, structured_items = inspect_zip_container(
-            raw_bytes, is_xlsx=(ext == "xlsx"), threats=threats
+            raw_bytes, is_xlsx=(ext in ("xlsx", "xlsm")), threats=threats
         )
     elif magic in ("utf8_text", "html_script"):
         extracted_text, parser_meta, structured_items = inspect_csv_or_text(raw_bytes, ext, threats)
 
-    ibans, text_items = extract_iban_and_skus_from_text(extracted_text)
+    ibans, text_items = extract_iban_and_skus_from_text(extracted_text, threats)
     all_items = structured_items if structured_items else text_items
     price_diffs = evaluate_business_diffs(ibans, all_items, active_baseline, threats)
 
@@ -527,16 +724,9 @@ def detonate_file(
     else:
         verdict = "APPROVED"
 
-    # Build sanitized summary (never includes raw executable/injection payload)
-    clean_lines = [
-        ZERO_WIDTH_RE.sub("", line).strip()
-        for line in extracted_text.splitlines()
-        if line.strip()
-    ]
-    safe_preview = " | ".join(clean_lines[:5])[:280]
-
+    # Zero raw text preview in receipt (prevents leaking confidential file contents)
     packet_core = {
-        "schema_version": "qdesk.v1",
+        "schema_version": "qdesk.v1.1",
         "verdict": verdict,
         "risk_score": risk_score,
         "box_file_id": box_file_id,
@@ -551,17 +741,16 @@ def detonate_file(
         "threats": threats,
         "price_diffs": price_diffs,
         "extracted_fields": {
-            "ibans_found": ibans,
+            "ibans_count": len(ibans),
             "line_items_count": len(all_items),
             "line_items": all_items,
-            "sanitized_preview": safe_preview if verdict == "APPROVED" else "[REDACTED_BY_SANDBOX_POLICY]",
+            "raw_preview_redacted": True,
         },
-        "sandbox_boundary": {
+        "sandbox_node": {
             "sprite": "qdesk-sandbox",
             "hostname": socket.gethostname(),
-            "box_connector_access": "DENIED",
-            "internet_egress": "DENY_ALL_POLICY",
             "llm_invoked": False,
+            "live_proof_endpoint": "/api/proof",
         },
         "detonation_ms": round((time.monotonic() - t0) * 1000, 2),
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -572,7 +761,6 @@ def detonate_file(
 
 
 def probe_isolation() -> dict[str, Any]:
-    # 1. Prove Box Connector Gateway rejects qdesk-sandbox (expect HTTP 403)
     box_status = None
     box_body = ""
     try:
@@ -587,7 +775,6 @@ def probe_isolation() -> dict[str, Any]:
         box_status = 0
         box_body = f"{type(e).__name__}: {e}"
 
-    # 2. Prove internet egress is blocked by Fly network-policy
     egress_blocked = False
     egress_detail = ""
     try:
@@ -626,7 +813,7 @@ def probe_isolation() -> dict[str, Any]:
 
 class SandboxHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
-        pass  # Keep stdout clean for structured logs
+        pass
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -664,7 +851,7 @@ class SandboxHandler(http.server.BaseHTTPRequestHandler):
             content_b64 = str(payload.get("content_base64") or "")
             file_bytes = base64.b64decode(content_b64, validate=True)
             if len(file_bytes) > MAX_UPLOAD_BYTES:
-                self._send_json(413, {"error": "file_exceeds_10mb_limit"})
+                self._send_json(413, {"error": "file_exceeds_5mb_limit"})
                 return
             box_file_id = payload.get("box_file_id")
             baseline = payload.get("baseline")
