@@ -146,7 +146,7 @@ def decode_pdf_hex_names(raw: bytes) -> bytes:
 
 
 def add_threat_once(threats: list[dict[str, Any]], code: str, severity: str, score: int, detail: str) -> None:
-    if any(t["code"] == code and t["detail"] == detail for t in threats):
+    if any(t["code"] == code for t in threats):
         return
     threats.append({"code": code, "severity": severity, "score": score, "detail": detail})
 
